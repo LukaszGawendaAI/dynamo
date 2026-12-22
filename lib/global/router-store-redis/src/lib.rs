@@ -133,6 +133,28 @@ impl AffinityStore for RedisAffinityStore {
         payload.as_deref().map(decode).transpose()
     }
 
+    /// One `MGET`, so a batch of any size costs one round trip. `MGET`
+    /// answers nil for a key of another type, so it has no WRONGTYPE error.
+    async fn read_many(
+        &self,
+        keys: &[AffinityKey],
+    ) -> Result<Vec<Option<AffinityBinding>>, AffinityError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (generation, mut connection) = self.connection.get().await.map_err(backend)?;
+        let result = redis::cmd("MGET")
+            .arg(keys.iter().map(key).collect::<Vec<_>>())
+            .query_async(&mut connection)
+            .await;
+        let payloads: Vec<Option<Vec<u8>>> =
+            self.connection.check(generation, result).map_err(backend)?;
+        Ok(payloads
+            .into_iter()
+            .map(|payload| decode(&payload?).ok())
+            .collect())
+    }
+
     async fn compare_exchange(
         &self,
         affinity_key: &AffinityKey,
@@ -142,7 +164,8 @@ impl AffinityStore for RedisAffinityStore {
         let (condition, revision) = match expected {
             Expected::Absent => ("absent", ""),
             Expected::Revision(revision) => ("revision", revision.as_str()),
-            Expected::Unreadable => ("repair", ""),
+            // Each of these writes without a condition, with or without a record.
+            Expected::Unreadable | Expected::Any => ("repair", ""),
         };
         let payload = serde_json::to_vec(&Record {
             schema_version: 1,
@@ -214,6 +237,69 @@ mod tests {
         ));
         assert_eq!(read().await, Ok(None));
         assert_eq!(server.accepted(), 3);
+    }
+
+    fn key_for(session: &str) -> AffinityKey {
+        AffinityKey {
+            scope: "scope".into(),
+            tenant: "tenant".into(),
+            policy: "headroom-v1".into(),
+            model: "model".into(),
+            session: session.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_many_is_one_mget_with_a_hit_a_miss_and_an_invalid_record() {
+        let server = StandIn::start(Plan::default()).await;
+        let store = RedisAffinityStore::new(&server.url, Duration::from_secs(2)).unwrap();
+        let keys = [key_for("hit"), key_for("miss"), key_for("invalid")];
+        let record =
+            br#"{"schema_version":1,"pool":"pool","revision":"r1","updated_at":1,"expires_at":2}"#;
+        {
+            let mut values = server.values.lock().unwrap();
+            values.insert(key(&keys[0]), record.to_vec());
+            values.insert(key(&keys[2]), b"broken".to_vec());
+        }
+
+        let read = store.read_many(&keys).await.unwrap();
+
+        let hit = AffinityBinding {
+            pool: serde_json::from_str("\"pool\"").unwrap(),
+            revision: "r1".into(),
+            updated_at: 1,
+            expires_at: 2,
+        };
+        assert_eq!(read, [Some(hit), None, None]);
+        let commands = server.commands();
+        let names = commands.iter().map(|words| &*words[0]).collect::<Vec<_>>();
+        assert_eq!(names, ["MGET"], "a batch must be one round trip");
+        let wanted = keys.iter().map(key).collect::<Vec<_>>();
+        assert_eq!(commands[0][1..], wanted[..], "the keys keep their order");
+
+        // An empty batch sends no command.
+        assert_eq!(store.read_many(&[]).await.unwrap(), []);
+        assert_eq!(server.commands().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn any_writes_without_a_condition() {
+        let server = StandIn::start(Plan::default()).await;
+        let store = RedisAffinityStore::new(&server.url, Duration::from_secs(2)).unwrap();
+        let binding = AffinityBinding {
+            pool: serde_json::from_str("\"pool\"").unwrap(),
+            revision: "r1".into(),
+            updated_at: 1,
+            expires_at: 2,
+        };
+        let _ = store
+            .compare_exchange(&key_for("prefix"), &Expected::Any, &binding)
+            .await;
+        // EVALSHA <sha> <key count> <key> <condition> ...
+        // The script has no branch for "repair": it goes to the plain SET.
+        let commands = server.commands();
+        assert_eq!(commands[0][0], "EVALSHA");
+        assert_eq!(commands[0][4], "repair");
     }
 
     #[tokio::test]
@@ -305,7 +391,55 @@ mod tests {
                 .unwrap(),
             WriteOutcome::Applied
         );
-        assert_eq!(second.read(&affinity_key).await.unwrap(), Some(binding));
+        assert_eq!(
+            second.read(&affinity_key).await.unwrap(),
+            Some(binding.clone())
+        );
+
+        // `Any` replaces a record of another revision, and creates one.
+        binding.revision = "any".into();
+        let created = AffinityKey {
+            session: "created-by-any".into(),
+            ..affinity_key.clone()
+        };
+        for target in [&affinity_key, &created] {
+            assert_eq!(
+                first
+                    .compare_exchange(target, &Expected::Any, &binding)
+                    .await
+                    .unwrap(),
+                WriteOutcome::Applied
+            );
+        }
+
+        // One batch: a hit, a miss, a record that does not decode, a hit.
+        let broken = AffinityKey {
+            session: "broken".into(),
+            ..affinity_key.clone()
+        };
+        redis::cmd("LPUSH")
+            .arg(key(&broken))
+            .arg("a list, not a string")
+            .exec_async(&mut connection)
+            .await
+            .unwrap();
+        let batch = [
+            affinity_key.clone(),
+            other_tenant,
+            broken.clone(),
+            created.clone(),
+        ];
+        assert_eq!(
+            second.read_many(&batch).await.unwrap(),
+            [Some(binding.clone()), None, None, Some(binding)]
+        );
+        for extra in [&created, &broken] {
+            redis::cmd("DEL")
+                .arg(key(extra))
+                .exec_async(&mut connection)
+                .await
+                .unwrap();
+        }
         redis::cmd("DEL")
             .arg(&redis_key)
             .exec_async(&mut connection)
